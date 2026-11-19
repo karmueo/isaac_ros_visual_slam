@@ -15,6 +15,8 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+# 构建 ROS 2 Visual SLAM 节点、依赖和测试。
+
 cmake_minimum_required(VERSION 3.22.1)
 project(isaac_ros_cuvslam LANGUAGES C CXX)
 
@@ -28,7 +30,6 @@ message( STATUS "Architecture: ${ARCHITECTURE}" )
 find_package(Boost COMPONENTS thread chrono REQUIRED)
 find_package(ament_cmake_auto REQUIRED)
 ament_auto_find_build_dependencies()
-include(ExternalProject)
 
 # Ensure CUDA imported targets (e.g., CUDA::nvtx3) are available
 find_package(CUDAToolkit REQUIRED)
@@ -37,7 +38,6 @@ find_package(isaac_ros_visual_slam_interfaces REQUIRED)
 find_library(ISAAC_ROS_COMMON_LIBRARY isaac_ros_common REQUIRED)
 find_library(ISAAC_ROS_VISUAL_SLAM_INTERFACES_TYPESUPPORT_CPP_LIBRARY
   isaac_ros_visual_slam_interfaces__rosidl_typesupport_cpp REQUIRED)
-get_filename_component(CUVSLAM_CUDA_ROOT "${CUDAToolkit_BIN_DIR}" DIRECTORY)
 
 # NVTX
 option(USE_NVTX "Enable NVTX markers for improved profiling (if available)" ON)
@@ -60,57 +60,7 @@ set(VISUAL_SLAM_LIBRARIES
   ${ISAAC_ROS_VISUAL_SLAM_INTERFACES_TYPESUPPORT_CPP_LIBRARY}
 )
 
-get_filename_component(CUVSLAM_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../cuvslam" REALPATH)
-if(NOT EXISTS "${CUVSLAM_SOURCE_DIR}/CMakeLists.txt")
-  message(FATAL_ERROR
-    "cuVSLAM source checkout missing at ${CUVSLAM_SOURCE_DIR}. "
-    "Run `git submodule update --init --recursive "
-    "ros_ws/src/isaac_ros_visual_slam/cuvslam`.")
-endif()
-
-if(CMAKE_BUILD_TYPE)
-  set(CUVSLAM_BUILD_TYPE "${CMAKE_BUILD_TYPE}")
-else()
-  set(CUVSLAM_BUILD_TYPE Release)
-endif()
-
-set(CUVSLAM_BINARY_DIR "${CMAKE_CURRENT_BINARY_DIR}/cuvslam")
-set(CUVSLAM_LIBRARY "${CUVSLAM_BINARY_DIR}/bin/libcuvslam.so")
-set(CUVSLAM_API_LAUNCHER "${CUVSLAM_BINARY_DIR}/bin/cuvslam_api_launcher")
-set(CUVSLAM_GIT_SAFE_DIR_ENV
-  GIT_CONFIG_COUNT=1
-  GIT_CONFIG_KEY_0=safe.directory
-  GIT_CONFIG_VALUE_0=${CUVSLAM_SOURCE_DIR}
-)
-
-externalproject_add(cuvslam_external
-  SOURCE_DIR "${CUVSLAM_SOURCE_DIR}"
-  BINARY_DIR "${CUVSLAM_BINARY_DIR}"
-  CMAKE_ARGS
-    -DCMAKE_BUILD_TYPE=${CUVSLAM_BUILD_TYPE}
-    -DCMAKE_INSTALL_PREFIX=${CUVSLAM_BINARY_DIR}/install
-    -DCUDAToolkit_ROOT=${CUVSLAM_CUDA_ROOT}
-    -DCUVSLAM_BUILD_SHARED_LIB=ON
-    -DUSE_CUDA=ON
-    -DUSE_NVTX=${USE_NVTX}
-    -DUSE_RERUN=OFF
-    -DUSE_CERES=OFF
-    -DUSE_CUNLS=OFF
-  BUILD_COMMAND ${CMAKE_COMMAND} -E env
-    ${CUVSLAM_GIT_SAFE_DIR_ENV}
-    ${CMAKE_COMMAND} --build <BINARY_DIR> --target cuvslam_api_launcher
-  INSTALL_COMMAND ""
-  BUILD_BYPRODUCTS
-    "${CUVSLAM_LIBRARY}"
-    "${CUVSLAM_API_LAUNCHER}"
-)
-
-add_library(cuvslam SHARED IMPORTED GLOBAL)
-set_target_properties(cuvslam PROPERTIES
-  IMPORTED_LOCATION "${CUVSLAM_LIBRARY}"
-  INTERFACE_INCLUDE_DIRECTORIES "${CUVSLAM_SOURCE_DIR}/libs"
-)
-add_dependencies(cuvslam cuvslam_external)
+include("${CMAKE_CURRENT_LIST_DIR}/../cmake/cuvslam_external.cmake")
 
 # visual_slam_node
 ament_auto_add_library(
@@ -183,6 +133,12 @@ if(BUILD_TESTING)
   ament_target_dependencies(${PROJECT_NAME}_test_message_stream_sequencer
     std_msgs
   )
+
+  include("${CMAKE_CURRENT_SOURCE_DIR}/offline/raw_data.cmake")
+  ament_add_gtest(${PROJECT_NAME}_test_raw_slam offline/test_raw_slam.cpp)
+  if(TARGET ${PROJECT_NAME}_test_raw_slam)
+    target_link_libraries(${PROJECT_NAME}_test_raw_slam isaac_raw_data)
+  endif()
 endif()
 
 

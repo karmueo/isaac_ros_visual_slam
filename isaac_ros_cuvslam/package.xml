@@ -62,6 +62,7 @@ reserved.
   <test_depend>isaac_ros_launch_utils</test_depend>
   <test_depend>isaac_ros_test</test_depend>
   <test_depend>rosbag2_storage_mcap</test_depend>
+  <test_depend>yaml-cpp</test_depend>
 
   <export>
     <build_type>ament_cmake</build_type>
