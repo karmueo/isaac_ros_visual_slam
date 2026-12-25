@@ -17,7 +17,7 @@
 
 /**
  * @file test_raw_slam.cpp
- * @brief 验证 RAW 数据选择、IMU 时序及 TUM 轨迹换算。
+ * @brief 验证 RAW 数据选择、双目惯性标定、IMU 时序及 TUM 轨迹换算。
  */
 
 #include <gtest/gtest.h>
@@ -38,6 +38,38 @@ namespace nvidia::isaac_ros::visual_slam::offline
 namespace
 {
 namespace fs = std::filesystem;
+
+/// 新版标定样例，包含可手算的双目外参和 IMU 内参。
+constexpr char kCalibrationYaml[] =
+  R"yaml(
+cam0:
+  T_cam_imu: [[1, 0, 0, 40], [0, 1, 0, 2], [0, 0, 1, -10], [0, 0, 0, 1]]
+  timeshift_cam_imu: 0.0071688532182790322
+  intrinsics: [680, 681, 960, 540]
+  distortion_model: fisheye
+  distortion_coeffs: [0.4, 0.1, -0.1, 0.07]
+  resolution: [1920, 1080]
+cam1:
+  T_cam_imu: [[1, 0, 0, -60], [0, 1, 0, 2], [0, 0, 1, -10], [0, 0, 0, 1]]
+  T_cam1_cam0: [[1, 0, 0, -100], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]
+  timeshift_cam_imu: 0.0071688532182790322
+  intrinsics: [682, 683, 959, 539]
+  distortion_model: fisheye
+  distortion_coeffs: [0.41, 0.12, -0.12, 0.08]
+  resolution: [1920, 1080]
+imu:
+  imu_model: scale-misalignment-no-gsens
+  accelerometer_noise_density: 0.003
+  accelerometer_random_walk: 0.005
+  gyroscope_noise_density: 0.0004
+  gyroscope_random_walk: 0.0006
+  gyro_bias: [0.01, 0.02, 0.03]
+  accel_bias: [0.1, -0.2, 0.3]
+  M_acc: [[2, 0, 0], [1, 1, 0], [0, 1, 2]]
+  M_gyro: [[2, 0, 0], [1, 3, 0], [0, 0, 1]]
+  A_g_sensitivity: [[0, 0, 0], [0, 0, 0], [0, 0, 0]]
+  C_gyro_i: [[0, -1, 0], [1, 0, 0], [0, 0, 1]]
+)yaml";
 
 /// 为每个测试提供独立的临时 RAW 目录和输出目录。
 class RawSlamTest : public testing::Test
@@ -71,8 +103,99 @@ protected:
     file.close();
   }
 
+  /**
+   * @brief 修改样例标定，检查解析错误是否包含文件路径和字段名。
+   * @param[in] field 预期报错的完整字段名。
+   * @param[in] original 待替换的片段，双目共有的值取最后一次出现（右相机）。
+   * @param[in] replacement 制造无效标定的替换片段。
+   */
+  void ExpectInvalidCalibration(
+    const char * field, const std::string & original, const std::string & replacement)
+  {
+    std::string yaml(kCalibrationYaml);  // 当前用例独立的标定副本。
+    const auto position = yaml.rfind(original);  // 样例中待修改的位置。
+    ASSERT_NE(position, std::string::npos) << original;
+    yaml.replace(position, original.size(), replacement);
+
+    const auto path = root_ / "calib.yaml";  // 待校验的标定文件。
+    Put(path.filename(), yaml);
+    try {
+      ReadCalibration(path);
+      FAIL() << "Expected invalid calibration field " << field;
+    } catch (const std::runtime_error & error) {
+      const std::string message(error.what());  // 解析器报告的错误。
+      EXPECT_NE(message.find(path.string()), std::string::npos) << message;
+      EXPECT_NE(message.find(field), std::string::npos) << message;
+    }
+  }
+
   fs::path root_;  ///< 当前测试专用目录。
 };
+
+/// 新格式使用 SI 零偏、嵌套噪声参数和相机时间基准。
+TEST_F(RawSlamTest, ReadsNewStereoImuCalibration)
+{
+  Put("calib.yaml", kCalibrationYaml);
+  const auto calibration = ReadCalibration(root_ / "calib.yaml");  // 解析后的标定。
+  EXPECT_EQ(calibration.gyro_bias, Eigen::Vector3d(0.01, 0.02, 0.03));
+  EXPECT_EQ(calibration.accel_bias, Eigen::Vector3d(0.1, -0.2, 0.3));
+  EXPECT_DOUBLE_EQ(calibration.gyro_noise, 0.0004);
+  EXPECT_DOUBLE_EQ(calibration.gyro_walk, 0.0006);
+  EXPECT_DOUBLE_EQ(calibration.accel_noise, 0.003);
+  EXPECT_DOUBLE_EQ(calibration.accel_walk, 0.005);
+  EXPECT_DOUBLE_EQ(calibration.cameras[0].camera_from_imu.translation().x(), 0.04);
+  EXPECT_DOUBLE_EQ(calibration.cameras[1].camera_from_imu.translation().x(), -0.06);
+
+  const Eigen::Vector3d zero = Eigen::Vector3d::Zero();  // 本段只检查时间。
+  const RawDataset dataset{
+    {{1'000'000, {}}}, {{8'168'853, zero, zero}, {9'168'853, zero, zero}}};  // 测试时序。
+  const auto schedule = MakeReplaySchedule(dataset, calibration.imu_offset_sec);  // 回放顺序。
+  EXPECT_EQ(schedule.imu_offset_ns, -7'168'853);
+  ASSERT_EQ(schedule.frames.size(), 1u);
+  EXPECT_EQ(schedule.frames.front().imu_end, 1u);
+}
+
+/// 先减零偏，再按标定矩阵校正，包括陀螺坐标轴旋转。
+TEST_F(RawSlamTest, CorrectsImuAxesAfterSubtractingBiases)
+{
+  Put("calib.yaml", kCalibrationYaml);
+  const auto calibration = ReadCalibration(root_ / "calib.yaml");  // 手算样例的标定。
+  const RawImu sample{42, {-3.99, 1.02, 3.03}, {4.1, 4.8, 11.3}};  // 带零偏的原始测量。
+  const auto corrected = CalibrateImuSample(sample, calibration);  // 校正后的同一条测量。
+  EXPECT_EQ(corrected.time_ns, sample.time_ns);
+  EXPECT_TRUE(corrected.gyro.isApprox(Eigen::Vector3d(1, 2, 3), 1e-12));
+  EXPECT_TRUE(corrected.accel.isApprox(Eigen::Vector3d(2, 3, 4), 1e-12));
+}
+
+/// 加速度计比例和非正交矩阵必须可逆。
+TEST_F(RawSlamTest, RejectsSingularImuCalibration)
+{
+  ExpectInvalidCalibration("imu.M_acc", "[0, 1, 2]", "[0, 0, 0]");
+}
+
+/// 正交的镜像变换同样不可用作陀螺仪旋转。
+TEST_F(RawSlamTest, RejectsReflectedGyroAxes)
+{
+  ExpectInvalidCalibration("imu.C_gyro_i", "[0, -1, 0]", "[0, 1, 0]");
+}
+
+/// 无加速度敏感项的陀螺仪模型必须拒绝非零敏感系数。
+TEST_F(RawSlamTest, RejectsNonzeroGyroSensitivity)
+{
+  ExpectInvalidCalibration("imu.A_g_sensitivity", "[0, 0, 0]", "[0, 0, 0.01]");
+}
+
+/// 拼接图的两路相机必须共享 IMU 时间修正。
+TEST_F(RawSlamTest, RejectsConflictingStereoTimeShifts)
+{
+  ExpectInvalidCalibration("cam1.timeshift_cam_imu", "0.0071688532182790322", "0.008");
+}
+
+/// 直接标定和两路相机到 IMU 外参必须给出一致的双目变换。
+TEST_F(RawSlamTest, RejectsConflictingStereoExtrinsics)
+{
+  ExpectInvalidCalibration("cam1.T_cam1_cam0", "-100]", "-90]");
+}
 
 /// 读表时通过列名定位字段，并以整对文件为单位选择目录。
 TEST_F(RawSlamTest, PrefersCompleteAlignedPair)

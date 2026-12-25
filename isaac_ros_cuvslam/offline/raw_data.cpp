@@ -22,6 +22,7 @@
 
 #include "raw_data.hpp"
 
+#include <Eigen/LU>
 #include <yaml-cpp/yaml.h>
 
 #include <algorithm>
@@ -155,27 +156,74 @@ fs::path ResolveImage(
   return path;
 }
 
+/** @brief 读取有限的 YAML 数值，并在错误中保留字段名。 */
+double ReadCalibrationNumber(const YAML::Node & node, const std::string & name)
+{
+  const double value = node.as<double>(std::numeric_limits<double>::quiet_NaN());  // 标定数值。
+  if (!std::isfinite(value)) {
+    throw std::runtime_error("Expected a finite number in calibration field " + name);
+  }
+  return value;
+}
+
 /** @brief 读取定长、数值有限的 YAML 序列。 */
 template<std::size_t N>
 std::array<double, N> ReadArray(const YAML::Node & node, const std::string & name)
 {
-  if (!node.IsSequence() || node.size() != N) {
+  if (!node || !node.IsSequence() || node.size() != N) {
     throw std::runtime_error("Invalid calibration field " + name);
   }
   std::array<double, N> values{};  // 校验后的参数顺序。
   for (std::size_t i = 0; i < N; ++i) {
-    values[i] = node[i].as<double>();
-    if (!std::isfinite(values[i])) {
-      throw std::runtime_error("Non-finite calibration field " + name);
-    }
+    values[i] = ReadCalibrationNumber(node[i], name);
   }
   return values;
+}
+
+/** @brief 按 YAML 的行顺序读取定长方阵。 */
+template<int Size>
+Eigen::Matrix<double, Size, Size> ReadMatrix(const YAML::Node & node, const std::string & name)
+{
+  if (!node || !node.IsSequence() || node.size() != Size) {
+    throw std::runtime_error("Invalid calibration field " + name);
+  }
+  Eigen::Matrix<double, Size, Size> matrix;  // 待填充的标定矩阵。
+  for (int row = 0; row < Size; ++row) {
+    const auto values = ReadArray<Size>(node[row], name);  // 当前行的数值。
+    matrix.row(row) = Eigen::Map<const Eigen::Matrix<double, 1, Size>>(values.data());
+  }
+  return matrix;
+}
+
+/** @brief 判断矩阵是否在标定容差内满足正交且行列式为 1。 */
+bool IsRotation(const Eigen::Matrix3d & rotation)
+{
+  return (rotation.transpose() * rotation).isApprox(Eigen::Matrix3d::Identity(), 1e-5) &&
+         std::abs(rotation.determinant() - 1.0) <= 1e-5;
+}
+
+/** @brief 读取刚体外参，将平移单位从毫米换算为米。 */
+Eigen::Isometry3d ReadTransform(const YAML::Node & node, const std::string & name)
+{
+  Eigen::Isometry3d transform(ReadMatrix<4>(node, name));  // 待规范化的外参。
+  const Eigen::Matrix3d rotation = transform.linear();  // 外参旋转。
+  if (!IsRotation(rotation) ||
+    !transform.matrix().row(3).isApprox(Eigen::RowVector4d(0, 0, 0, 1), 1e-10))
+  {
+    throw std::runtime_error(name + " must be a rigid transform");
+  }
+  transform.linear() = Eigen::Quaterniond(rotation).normalized().toRotationMatrix();
+  transform.translation() *= 0.001;
+  return transform;
 }
 
 /** @brief 读取一台相机的鱼眼标定，将外参的毫米换算为米。 */
 CameraCalibration ReadCamera(const YAML::Node & node, const std::string & name)
 {
-  if (node["distortion_model"].as<std::string>() != "fisheye") {
+  if (!node || !node.IsMap()) {
+    throw std::runtime_error("Expected a calibration mapping for " + name);
+  }
+  if (node["distortion_model"].as<std::string>("") != "fisheye") {
     throw std::runtime_error(name + ": expected fisheye distortion model");
   }
   CameraCalibration camera{};  // 待填充的单目标定。
@@ -195,34 +243,121 @@ CameraCalibration ReadCamera(const YAML::Node & node, const std::string & name)
     throw std::runtime_error(name + ": focal lengths must be positive");
   }
 
-  const auto extrinsic = node["T_cam_imu"];  // IMU 到该相机的齐次矩阵。
-  if (!extrinsic.IsSequence() || extrinsic.size() != 4) {
-    throw std::runtime_error(name + ": expected a 4x4 T_cam_imu matrix");
-  }
-  for (int row = 0; row < 4; ++row) {
-    const auto values = ReadArray<4>(extrinsic[row], name + ".T_cam_imu");  // 外参矩阵的一行。
-    camera.camera_from_imu.matrix().row(row) = Eigen::Map<const Eigen::RowVector4d>(values.data());
-  }
-  const Eigen::Matrix3d rotation = camera.camera_from_imu.linear();  // 外参旋转。
-  if (!(rotation.transpose() * rotation).isApprox(Eigen::Matrix3d::Identity(), 1e-5) ||
-    std::abs(rotation.determinant() - 1.0) > 1e-5 ||
-    !camera.camera_from_imu.matrix().row(3).isApprox(Eigen::RowVector4d(0, 0, 0, 1), 1e-10))
-  {
-    throw std::runtime_error(name + ": T_cam_imu must be a rigid transform");
-  }
-  camera.camera_from_imu.linear() = Eigen::Quaterniond(rotation).normalized().toRotationMatrix();
-  camera.camera_from_imu.translation() *= 0.001;
+  camera.camera_from_imu = ReadTransform(node["T_cam_imu"], name + ".T_cam_imu");
   return camera;
 }
 
 /** @brief 读取必须为正的有限 IMU 噪声参数。 */
-double ReadNoise(const YAML::Node & yaml, const char * name)
+double ReadNoise(const YAML::Node & imu, const char * name)
 {
-  const double value = yaml[name].as<double>();  // 标定文件给出的噪声值。
-  if (!std::isfinite(value) || value <= 0.0) {
-    throw std::runtime_error(std::string("Invalid calibration field ") + name);
+  const std::string field = std::string("imu.") + name;  // 噪声参数的完整字段名。
+  const double value = ReadCalibrationNumber(imu[name], field);  // 标定噪声值。
+  if (value <= 0.0) {
+    throw std::runtime_error("Expected a positive value in calibration field " + field);
   }
   return value;
+}
+
+/** @brief 求 IMU 内参矩阵的逆，并定位不可逆或溢出的标定矩阵。 */
+Eigen::Matrix3d InvertImuMatrix(const Eigen::Matrix3d & matrix, const char * name)
+{
+  if (matrix.allFinite()) {
+    const Eigen::FullPivLU<Eigen::Matrix3d> decomposition(matrix);  // 带主元的可逆性检查。
+    if (decomposition.isInvertible()) {
+      const Eigen::Matrix3d inverse = decomposition.inverse();  // 实际用于测量校正的矩阵。
+      if (inverse.allFinite()) {
+        return inverse;
+      }
+    }
+  }
+  throw std::runtime_error(std::string("Expected a finite invertible matrix in ") + name);
+}
+
+/** @brief 校验时间修正范围并换算为整数纳秒。 */
+int64_t OffsetToNanoseconds(double seconds, const char * name)
+{
+  if (!std::isfinite(seconds) || std::abs(seconds) > 10.0) {
+    throw std::runtime_error(std::string(name) + " must be finite and within +/-10 seconds");
+  }
+  return std::llround(seconds * kNanosecondsPerSecond);
+}
+
+/**
+ * @brief 校验双目几何关系，并将两路相机共有的时间偏移换到相机时间轴。
+ * @param[in] yaml 标定文件根节点。
+ * @param[in,out] calibration 写入双目标定及 IMU 时间修正量。
+ * @throws std::runtime_error 相机标定无效或两路标定不一致。
+ */
+void ReadStereoCalibration(const YAML::Node & yaml, Calibration & calibration)
+{
+  const auto cam0 = yaml["cam0"];  // 左相机 YAML 节点。
+  const auto cam1 = yaml["cam1"];  // 右相机 YAML 节点。
+  calibration.cameras = {ReadCamera(cam0, "cam0"), ReadCamera(cam1, "cam1")};
+  const auto & left = calibration.cameras[0];  // 左目标定。
+  const auto & right = calibration.cameras[1];  // 右目标定。
+  if (left.width != right.width || left.height != right.height) {
+    throw std::runtime_error("Left and right calibration resolutions must match");
+  }
+  const auto stereo = right.camera_from_imu * left.camera_from_imu.inverse();  // 左到右外参。
+  if (stereo.translation().norm() < 1e-6) {
+    throw std::runtime_error("Calibration has a zero stereo baseline");
+  }
+  const auto stereo_field =
+    ReadTransform(cam1["T_cam1_cam0"], "cam1.T_cam1_cam0");  // 文件中的直接双目外参。
+  if (!stereo.linear().isApprox(stereo_field.linear(), 1e-5) ||
+    (stereo.translation() - stereo_field.translation()).norm() > 1e-5)
+  {
+    throw std::runtime_error("cam1.T_cam1_cam0 disagrees with the two T_cam_imu transforms");
+  }
+
+  // YAML 给出 t_imu = t_cam + timeshift，回放把 IMU 时间换到相机时钟。
+  const double left_shift =  // 左相机到 IMU 的时间偏移（秒）。
+    ReadCalibrationNumber(cam0["timeshift_cam_imu"], "cam0.timeshift_cam_imu");
+  const double right_shift =  // 右相机到 IMU 的时间偏移（秒）。
+    ReadCalibrationNumber(cam1["timeshift_cam_imu"], "cam1.timeshift_cam_imu");
+  if (OffsetToNanoseconds(left_shift, "cam0.timeshift_cam_imu") !=
+    OffsetToNanoseconds(right_shift, "cam1.timeshift_cam_imu"))
+  {
+    throw std::runtime_error("cam1.timeshift_cam_imu must agree with cam0.timeshift_cam_imu");
+  }
+  calibration.imu_offset_sec = -left_shift;
+}
+
+/**
+ * @brief 读取 IMU 零偏和噪声，预计算每条测量共用的校正矩阵。
+ * @param[in] imu 标定文件中的 IMU 节点。
+ * @param[in,out] calibration 写入 IMU 参数，保留双目标定和时间修正量。
+ * @throws std::runtime_error IMU 模型不支持或标定参数无效。
+ */
+void ReadImuCalibration(const YAML::Node & imu, Calibration & calibration)
+{
+  if (!imu || !imu.IsMap()) {
+    throw std::runtime_error("Expected a calibration mapping for imu");
+  }
+  if (imu["imu_model"].as<std::string>("") != "scale-misalignment-no-gsens") {
+    throw std::runtime_error("imu.imu_model must be scale-misalignment-no-gsens");
+  }
+  const auto gyro = ReadArray<3>(imu["gyro_bias"], "imu.gyro_bias");  // rad/s。
+  const auto accel = ReadArray<3>(imu["accel_bias"], "imu.accel_bias");  // m/s²。
+  calibration.gyro_bias = Eigen::Map<const Eigen::Vector3d>(gyro.data());
+  calibration.accel_bias = Eigen::Map<const Eigen::Vector3d>(accel.data());
+  calibration.gyro_noise = ReadNoise(imu, "gyroscope_noise_density");
+  calibration.gyro_walk = ReadNoise(imu, "gyroscope_random_walk");
+  calibration.accel_noise = ReadNoise(imu, "accelerometer_noise_density");
+  calibration.accel_walk = ReadNoise(imu, "accelerometer_random_walk");
+
+  const auto accel_matrix = ReadMatrix<3>(imu["M_acc"], "imu.M_acc");  // 加速度计内参。
+  const auto gyro_matrix = ReadMatrix<3>(imu["M_gyro"], "imu.M_gyro");  // 陀螺仪内参。
+  const auto gyro_from_imu =
+    ReadMatrix<3>(imu["C_gyro_i"], "imu.C_gyro_i");  // IMU 到陀螺仪轴向的旋转。
+  if (!IsRotation(gyro_from_imu)) {
+    throw std::runtime_error("imu.C_gyro_i must be a rotation matrix");
+  }
+  if (!ReadMatrix<3>(imu["A_g_sensitivity"], "imu.A_g_sensitivity").isZero(0.0)) {
+    throw std::runtime_error("imu.A_g_sensitivity must be zero for scale-misalignment-no-gsens");
+  }
+  calibration.accel_correction = InvertImuMatrix(accel_matrix, "imu.M_acc");
+  calibration.gyro_correction = InvertImuMatrix(gyro_matrix * gyro_from_imu, "imu.M_gyro");
 }
 
 }  // namespace
@@ -276,54 +411,42 @@ RawDataset ReadRawDataset(const fs::path & directory)
   return dataset;
 }
 
-/** @brief 校验 EGO YAML 并统一外参和偏置单位。 */
+/**
+ * @brief 按双目、IMU 的顺序解析 EGO 标定，并为错误附上文件路径。
+ * @param[in] path 标定 YAML 路径。
+ * @return 已校验的双目与 IMU 标定。
+ * @throws std::runtime_error 文件不可读或标定无效。
+ */
 Calibration ReadCalibration(const fs::path & path)
 {
   try {
     const auto yaml = YAML::LoadFile(path.string());  // 标定文件根节点。
     Calibration calibration{};  // 待填充的双目和 IMU 标定。
-    calibration.cameras = {ReadCamera(yaml["cam0"], "cam0"), ReadCamera(yaml["cam1"], "cam1")};
-    const auto & left = calibration.cameras[0];  // 左目标定。
-    const auto & right = calibration.cameras[1];  // 右目标定。
-    if (left.width != right.width || left.height != right.height) {
-      throw std::runtime_error("Left and right calibration resolutions must match");
-    }
-    if ((left.camera_from_imu * right.camera_from_imu.inverse()).translation().norm() < 1e-6) {
-      throw std::runtime_error("Calibration has a zero stereo baseline");
-    }
-
-    const auto imu = yaml["imu"];  // IMU 偏置节点。
-    const auto gyro = ReadArray<3>(imu["gyroscope_bias"], "imu.gyroscope_bias");  // deg/s。
-    const auto accel = ReadArray<3>(imu["accelerometer_bias"], "imu.accelerometer_bias");  // m/s²。
-    const double radians_per_degree = std::acos(-1.0) / 180.0;  // 角速度换算比例。
-    calibration.gyro_bias = Eigen::Map<const Eigen::Vector3d>(gyro.data()) * radians_per_degree;
-    calibration.accel_bias = Eigen::Map<const Eigen::Vector3d>(accel.data());
-    calibration.gyro_noise = ReadNoise(yaml, "gyroscope_noise_density");
-    calibration.gyro_walk = ReadNoise(yaml, "gyroscope_random_walk");
-    calibration.accel_noise = ReadNoise(yaml, "accelerometer_noise_density");
-    calibration.accel_walk = ReadNoise(yaml, "accelerometer_random_walk");
-    const auto offset = yaml["ROS.ImuTimeOffsetSec"];  // 可选固定时间修正。
-    if (offset && !offset.IsNull()) {
-      calibration.imu_offset_sec = offset.as<double>();
-    }
+    ReadStereoCalibration(yaml, calibration);
+    ReadImuCalibration(yaml["imu"], calibration);
     return calibration;
   } catch (const std::exception & error) {
     throw std::runtime_error(path.string() + ": " + error.what());
   }
 }
 
+/** @brief 扣除零偏并校正 IMU 测量的比例和轴向，保留原时间戳。 */
+RawImu CalibrateImuSample(const RawImu & sample, const Calibration & calibration)
+{
+  return {sample.time_ns,
+    calibration.gyro_correction * (sample.gyro - calibration.gyro_bias),
+    calibration.accel_correction * (sample.accel - calibration.accel_bias)};
+}
+
 /** @brief 依次选出有 IMU 覆盖且有新增测量的相机帧。 */
 ReplaySchedule MakeReplaySchedule(const RawDataset & dataset, double imu_offset_sec)
 {
-  if (!std::isfinite(imu_offset_sec) || std::abs(imu_offset_sec) > 10.0) {
-    throw std::runtime_error("IMU time offset must be finite and within +/-10 seconds");
-  }
+  const auto offset = OffsetToNanoseconds(imu_offset_sec, "IMU time offset");  // 纳秒修正量。
   if (dataset.imu.empty()) {
     throw std::runtime_error("Cannot schedule frames without IMU samples");
   }
   ReplaySchedule schedule{};  // 回放计划和跳帧统计。
-  schedule.imu_offset_ns = std::llround(imu_offset_sec * kNanosecondsPerSecond);
-  const auto offset = schedule.imu_offset_ns;  // 实际使用的整数纳秒修正量。
+  schedule.imu_offset_ns = offset;
   // 原始时间非负，负偏移可能产生合法的负时间，只有正偏移需要检查上溢。
   if (offset > 0 && dataset.imu.back().time_ns > std::numeric_limits<int64_t>::max() - offset) {
     throw std::runtime_error("IMU time offset puts a timestamp outside the int64 range");

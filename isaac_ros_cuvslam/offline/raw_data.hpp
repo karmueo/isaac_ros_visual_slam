@@ -44,7 +44,7 @@ struct RawImage
   std::filesystem::path path;  ///< 图像路径。
 };
 
-/// IMU 原始测量，向量使用采集设备的 IMU 坐标系。
+/// 离线回放的一条 IMU 测量，使用 SI 单位。
 struct RawImu
 {
   int64_t time_ns;  ///< 对齐表中的 IMU 时间戳。
@@ -75,11 +75,13 @@ struct Calibration
   std::array<CameraCalibration, 2> cameras;  ///< 左、右相机的标定。
   Eigen::Vector3d gyro_bias;  ///< 陀螺仪偏置，单位 rad/s。
   Eigen::Vector3d accel_bias;  ///< 加速度计偏置，单位 m/s²。
+  Eigen::Matrix3d gyro_correction;  ///< 陀螺比例、非正交和轴向校正矩阵。
+  Eigen::Matrix3d accel_correction;  ///< 加速度计比例和非正交校正矩阵。
   double gyro_noise;  ///< 陀螺仪噪声密度。
   double gyro_walk;  ///< 陀螺仪随机游走。
   double accel_noise;  ///< 加速度计噪声密度。
   double accel_walk;  ///< 加速度计随机游走。
-  double imu_offset_sec = 0.0;  ///< 加到 IMU 时间上的修正量，单位秒。
+  double imu_offset_sec;  ///< 将 IMU 时间换到相机时间轴的修正量，单位秒。
 };
 
 /// 每次跟踪前需要送入的新 IMU 测量范围。
@@ -114,6 +116,14 @@ RawDataset ReadRawDataset(const std::filesystem::path & directory);
  * @throws std::runtime_error 标定不可读或无效。
  */
 Calibration ReadCalibration(const std::filesystem::path & path);
+
+/**
+ * @brief 扣除原始测量的零偏并应用 IMU 内参矩阵。
+ * @param[in] sample 使用 SI 单位的原始 IMU 测量。
+ * @param[in] calibration 已校验的离线标定。
+ * @return 标定 IMU 坐标系中的测量，保留原时间戳。
+ */
+RawImu CalibrateImuSample(const RawImu & sample, const Calibration & calibration);
 
 /**
  * @brief 根据修正后的 IMU 时间生成回放顺序。

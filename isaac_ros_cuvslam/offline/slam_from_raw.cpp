@@ -195,18 +195,17 @@ cuvslam::Rig MakeRig(const Calibration & calibration, double imu_hz)
   return rig;
 }
 
-/** @brief 将已扣除偏置的 IMU 测量按原标定轴向和修正后的时间提交。 */
+/** @brief 将测量校正到标定的 IMU 坐标系，并按相机时间基准提交。 */
 void RegisterImu(
   cuvslam::Odometry & odometry, const RawImu & sample, const Calibration & calibration,
   int64_t offset_ns)
 {
+  const auto corrected = CalibrateImuSample(sample, calibration);  // 已应用 IMU 内参的测量。
   cuvslam::ImuMeasurement measurement{};  // cuVSLAM 接收的 IMU 测量。
-  measurement.timestamp_ns = sample.time_ns + offset_ns;
+  measurement.timestamp_ns = corrected.time_ns + offset_ns;
   for (int axis = 0; axis < 3; ++axis) {
-    measurement.angular_velocities[axis] =
-      static_cast<float>(sample.gyro[axis] - calibration.gyro_bias[axis]);
-    measurement.linear_accelerations[axis] =
-      static_cast<float>(sample.accel[axis] - calibration.accel_bias[axis]);
+    measurement.angular_velocities[axis] = static_cast<float>(corrected.gyro[axis]);
+    measurement.linear_accelerations[axis] = static_cast<float>(corrected.accel[axis]);
   }
   odometry.RegisterImuMeasurement(0, measurement);
 }

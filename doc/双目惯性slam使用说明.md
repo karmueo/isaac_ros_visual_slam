@@ -21,13 +21,14 @@ env -u LD_LIBRARY_PATH ctest --test-dir build/raw-slam --output-on-failure
 
 按本机的 CUDA 安装位置调整 `CUDAToolkit_ROOT`。只构建运行程序时，可以配置 `-DBUILD_TESTING=OFF` 跳过 GoogleTest。`CMAKE_PREFIX_PATH=/usr` 优先查找系统开发包，`env -u LD_LIBRARY_PATH` 让子进程使用系统运行库。如果旧 Conda 仍引发 `GLIBCXX_3.4.32 not found`，改用新的构建目录重新配置，以清除缓存的依赖路径。
 
-## 运行 test1
+## 运行 test3
 
 ```bash
 env -u LD_LIBRARY_PATH ./build/raw-slam/isaac_slam_from_raw \
-  --raw-dir /home/scl/work/slam/ego_data_collector/output/test1 \
-  --calib /mnt/data/stereo_live_bags/stereo_live_bags_20261117/calib.yaml \
-  --trajectory-frame both
+  --raw-dir dataset/002/2026_1204/raw/test3 \
+  --calib dataset/002/calib.yaml \
+  --trajectory-frame both \
+  --output-dir dataset/002/2026_1204/result/isaac_vslam
 ```
 
 | 参数 | 作用 | 默认值 |
@@ -36,7 +37,7 @@ env -u LD_LIBRARY_PATH ./build/raw-slam/isaac_slam_from_raw \
 | `--calib FILE` | 本次采集对应的 EGO 鱼眼相机及 IMU 标定 | 依次查找 RAW 目录及其父目录下的 `calib.yaml` |
 | `--trajectory-frame cam0\|imu\|both` | 导出左相机、IMU 或两条轨迹 | `cam0` |
 | `--output-dir DIRECTORY` | 轨迹输出目录 | 当前运行目录下的 `output/` |
-| `--imu-time-offset-sec SECONDS` | 加到 IMU 时间戳上的固定修正，范围 ±10 秒 | 标定字段 `ROS.ImuTimeOffsetSec`，缺省为零 |
+| `--imu-time-offset-sec SECONDS` | 显式覆盖加到 IMU 时间戳上的修正量，范围 ±10 秒 | 取 `timeshift_cam_imu` 的相反数 |
 
 成功时终端打印输出文件路径。运行日志给出输入数量、测得的 IMU 频率、时间覆盖不足的跳帧数、跟踪丢失数和导出位姿数。无有效 SLAM 位姿时，程序返回错误。
 
@@ -46,7 +47,9 @@ env -u LD_LIBRARY_PATH ./build/raw-slam/isaac_slam_from_raw \
 - 优先使用 `aligned/` 下完整的 `image_timestamps.txt` 和 `imu.csv`，其次查找 RAW 根目录下同名的文件对。两个文件均为带表头的 CSV，时间戳为严格递增的非负整数纳秒。
 - `image_timestamps.txt` 使用 `image_file` 和 `cam_time_ns` 列。`image_file` 相对于 `images/`。
 - `imu.csv` 使用 `time_ns`、`gyro_x_rad_s`、`gyro_y_rad_s`、`gyro_z_rad_s`、`acc_x_m_s2`、`acc_y_m_s2` 和 `acc_z_m_s2` 列。程序根据测量时间跨度计算 IMU 频率，按修正后的时间把 IMU 融合进双目跟踪。
-- 标定中 `cam0`、`cam1` 提供 `intrinsics`、`distortion_model: fisheye`、`distortion_coeffs`、`resolution` 和 `T_cam_imu`。`T_cam_imu` 从 IMU 变换到对应相机，平移单位为毫米。IMU 加速度计偏置用 m/s²，陀螺偏置用 deg/s。四项噪声字段为 `gyroscope_noise_density`、`gyroscope_random_walk`、`accelerometer_noise_density` 和 `accelerometer_random_walk`。
+- `cam0`、`cam1` 提供鱼眼内参、分辨率及 `T_cam_imu`。`T_cam_imu` 将点从 IMU 坐标系变换到对应相机坐标系。`cam1.T_cam1_cam0` 用于校验双目外参。标定平移单位为毫米。
+- 两路 `timeshift_cam_imu` 以秒为单位，换算到纳秒后须一致。标定采用 `t_imu = t_cam + timeshift_cam_imu`，回放从 IMU 时间戳减去该偏移，把测量换到相机时间轴。`test3` 的默认修正量为 `-7168853 ns`。
+- `imu` 提供 `scale-misalignment-no-gsens` 模型的零偏、内参、噪声密度和随机游走。`gyro_bias` 的单位为 rad/s，`accel_bias` 的单位为 m/s²。回放应用 `M_acc⁻¹(a - accel_bias)` 和 `(M_gyro · C_gyro_i)⁻¹(w - gyro_bias)`，该模型要求 `A_g_sensitivity` 为零。
 
 ## TUM 轨迹与坐标系
 
